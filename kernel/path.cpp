@@ -12,6 +12,7 @@
 #endif
 #include <string>
 #include <string_view>
+#include <vector>
 #include <sys/file.h>
 #include <sys/syscall.h>
 #include <sys/xattr.h>
@@ -536,9 +537,86 @@ bool staged_tmp_publish_link(const char* src, const char* dst) {
   return target_derived_tmp_name(src_slash + 1, dst_slash + 1);
 }
 
+int darwin_to_linux_errno(int de) {
+  if (de >= 1 && de <= 34 && de != darwin::EDEADLK_) return de;
+  switch (de) {
+    case darwin::EDEADLK_: return EDEADLK;
+    case darwin::EAGAIN_: return EAGAIN;
+    case darwin::ENOTSUP_:
+    case darwin::EOPNOTSUPP_: return EOPNOTSUPP;
+    case darwin::ELOOP_: return ELOOP;
+    case darwin::ENAMETOOLONG_: return ENAMETOOLONG;
+    case 69: return EDQUOT;
+    case 70: return ESTALE;
+    case darwin::EOVERFLOW_: return EOVERFLOW;
+    case darwin::ENOATTR_: return ENODATA;
+    default: return EIO;
+  }
+}
+
+// Copies guest-visible `user.*` xattrs (excluding internal `user.idroid.*`
+// bookkeeping) directly across the opened descriptors so staged publication
+// never drops attributes such as quarantine metadata or resource forks.
+int copy_guest_xattrs(int in, int out) {
+  std::vector<char> names;
+  ssize_t list_len = 0;
+  for (int attempt = 0; attempt < 4; ++attempt) {
+    ssize_t need = flistxattr(in, nullptr, 0);
+    if (need < 0) return (errno == ENOTSUP || errno == EOPNOTSUPP) ? 0 : errno;
+    if (need == 0) return 0;
+    names.resize(static_cast<size_t>(need));
+    list_len = flistxattr(in, names.data(), names.size());
+    if (list_len >= 0) break;
+    if (errno != ERANGE) return errno;
+  }
+  if (list_len < 0) return ERANGE;
+
+  std::vector<char> value;
+  for (ssize_t i = 0; i < list_len;) {
+    const char* key = names.data() + i;
+    const size_t avail = static_cast<size_t>(list_len - i);
+    const size_t key_len = strnlen(key, avail);
+    if (key_len == avail) break;
+    i += static_cast<ssize_t>(key_len) + 1;
+    if (key_len < 5 || strncmp(key, "user.", 5) != 0 ||
+        (key_len >= 12 && strncmp(key, "user.idroid.", 12) == 0)) {
+      continue;
+    }
+    ssize_t val_len = -1;
+    bool missing = false;
+    for (int attempt = 0; attempt < 4; ++attempt) {
+      ssize_t need = fgetxattr(in, key, nullptr, 0);
+      if (need < 0) {
+        if (errno == ENODATA) {
+          missing = true;
+          break;
+        }
+        return errno;
+      }
+      if (need == 0) {
+        val_len = 0;
+        break;
+      }
+      value.resize(static_cast<size_t>(need));
+      val_len = fgetxattr(in, key, value.data(), value.size());
+      if (val_len >= 0) break;
+      if (errno == ENODATA) {
+        missing = true;
+        break;
+      }
+      if (errno != ERANGE) return errno;
+    }
+    if (missing) continue;
+    if (val_len < 0) return ERANGE;
+    const void* data = val_len > 0 ? value.data() : "";
+    if (fsetxattr(out, key, data, static_cast<size_t>(val_len), 0) != 0) return errno;
+  }
+  return 0;
+}
+
 // Android SELinux denies file:link on app_data_file (EACCES), which breaks dpkg's status-old and
 // .dpkg-tmp backup hard links under /private/var/jb as well as same-directory staged `.tmp`
-// atomic publication. Materialize an atomic sibling copy with preserved guest owner/mode/times
+// atomic publication. Materialize an atomic sibling copy with preserved guest metadata/xattrs
 // and publish via RENAME_NOREPLACE so EEXIST semantics stay intact.
 int copy_file_link(const char* src, const char* dst, bool allow_symlink, bool single_link_only,
                    int fallback_error) {
@@ -620,13 +698,48 @@ int copy_file_link(const char* src, const char* dst, bool allow_symlink, bool si
     }
     if (copy_err) break;
   }
-  close(in);
+  if (!copy_err) copy_err = copy_guest_xattrs(in, out);
   if (!copy_err) {
-    (void)darwin::set_owner(tmp.c_str(), out, st.st_uid, st.st_gid, false, true);
-    (void)darwin::set_guest_mode(tmp.c_str(), out, st.st_mode & 07777, false);
-    const struct timespec times[2] = {st.st_atim, st.st_mtim};
-    (void)futimens(out, times);
+    int64_t cr_sec = 0, cr_nsec = 0;
+    if (darwin::get_guest_crtime(src, in, false, &cr_sec, &cr_nsec)) {
+      if (int de = darwin::set_guest_crtime(tmp.c_str(), out, cr_sec, cr_nsec, false))
+        copy_err = darwin_to_linux_errno(de);
+    }
   }
+  if (!copy_err) {
+    uint32_t flags = 0;
+    int de = darwin::read_guest_flags(src, in, false, &flags, nullptr);
+    if (de == 0) {
+      if (darwin::g_macos_ssv) flags &= ~darwin::UF_TRACKED_;
+      if (flags) {
+        if (int sde = darwin::set_guest_flags(tmp.c_str(), out, flags, false))
+          copy_err = darwin_to_linux_errno(sde);
+      }
+    } else if (de != darwin::ENOTSUP_ && de != darwin::EOPNOTSUPP_) {
+      copy_err = darwin_to_linux_errno(de);
+    }
+  }
+  if (!copy_err) {
+    if (int de = darwin::set_owner(tmp.c_str(), out, st.st_uid, st.st_gid, false, true))
+      copy_err = darwin_to_linux_errno(de);
+  }
+  if (!copy_err) {
+    const uint32_t perms = st.st_mode & 07777;
+    if (int de = darwin::set_guest_mode(tmp.c_str(), out, perms, false)) {
+      copy_err = darwin_to_linux_errno(de);
+    } else if (((perms & 0777) | 0600) != perms) {
+      uint16_t v = static_cast<uint16_t>(perms);
+      if (fsetxattr(out, darwin::kModeAttr, &v, sizeof v, 0) != 0 &&
+          errno != ENOTSUP && errno != EOPNOTSUPP) {
+        copy_err = errno;
+      }
+    }
+  }
+  if (!copy_err) {
+    const struct timespec times[2] = {st.st_atim, st.st_mtim};
+    if (futimens(out, times) != 0) copy_err = errno;
+  }
+  close(in);
   if (close(out) != 0 && !copy_err) copy_err = errno;
   if (copy_err) {
     unlink(tmp.c_str());

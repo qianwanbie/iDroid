@@ -13,6 +13,7 @@
 #include <cstring>
 #include <string>
 #include <sys/stat.h>
+#include <sys/xattr.h>
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -628,13 +629,24 @@ int main() {
       return true;
     };
 
-    // 1. Target-derived `<dst>.<suffix>.tmp` -> `<dst>` publishes atomically with metadata and EEXIST.
+    // 1. Target-derived `<dst>.<suffix>.tmp` -> `<dst>` publishes atomically with metadata,
+    //    guest extended attributes, and non-clobber EEXIST.
     std::string pub = stage_dir + "/session.v4.jsonl.zstd";
     std::string tmp_hex = pub + ".d0f78981b36e.tmp";
     bool ok_stage = write_file_str(tmp_hex, "zstd-payload", 12);
     if (ok_stage) {
       (void)darwin::set_guest_mode(tmp_hex.c_str(), -1, 0640);
       (void)darwin::set_owner(tmp_hex.c_str(), -1, 501, 20);
+      const bool have_xattr =
+          setxattr(tmp_hex.c_str(), "user.com.apple.quarantine", "0081;staged", 11, 0) == 0;
+      if (have_xattr) {
+        ok_stage = ok_stage &&
+                   setxattr(tmp_hex.c_str(), "user.com.example.empty", "", 0, 0) == 0 &&
+                   darwin::set_guest_crtime(tmp_hex.c_str(), -1, 1699999000, 123, false) == 0 &&
+                   darwin::set_guest_flags(tmp_hex.c_str(), -1, 0x20, false) == 0;
+      } else if (errno != ENOTSUP && errno != EOPNOTSUPP) {
+        ok_stage = false;
+      }
       struct timespec ts[2] = {{1700000100, 0}, {1700000200, 0}};
       (void)utimensat(AT_FDCWD, tmp_hex.c_str(), ts, AT_SYMLINK_NOFOLLOW);
       int r1 = path::link_fallback(tmp_hex.c_str(), pub.c_str(), EACCES);
@@ -646,14 +658,44 @@ int main() {
       unlink(tmp_hex.c_str());
       struct stat pst{};
       std::string body;
-      ok_stage = (r1 == 0 && r_dup == EEXIST && stat(pub.c_str(), &pst) == 0 &&
+      ok_stage = ok_stage && (r1 == 0 && r_dup == EEXIST && stat(pub.c_str(), &pst) == 0 &&
                   read_file_str(pub, body) && body == "zstd-payload");
       if (ok_stage) {
         darwin::apply_guest_mode(pst, pub.c_str(), -1);
         ok_stage = ((pst.st_mode & 07777) == 0640 && pst.st_uid == 501 && pst.st_gid == 20 &&
                     pst.st_mtim.tv_sec == 1700000200);
       }
+      if (ok_stage && have_xattr) {
+        char qbuf[32] = {};
+        ssize_t qn = getxattr(pub.c_str(), "user.com.apple.quarantine", qbuf, sizeof qbuf);
+        ssize_t en = getxattr(pub.c_str(), "user.com.example.empty", qbuf, sizeof qbuf);
+        int64_t cr_s = 0, cr_ns = 0;
+        ok_stage = (qn == 11 && memcmp(qbuf, "0081;staged", 11) == 0 && en == 0 &&
+                    darwin::get_guest_crtime(pub.c_str(), -1, false, &cr_s, &cr_ns) &&
+                    cr_s == 1699999000 && cr_ns == 123 &&
+                    darwin::get_guest_flags(pub.c_str(), -1, false) == 0x20);
+      }
       unlink(pub.c_str());
+    }
+
+    // 1b. Metadata restoration failure aborts publication with a Linux errno and cleans up temp files.
+    {
+      std::string fail_dir = stage_dir + "/meta-fail";
+      mkdir(fail_dir.c_str(), 0755);
+      std::string fail_dst = fail_dir + "/report.txt";
+      std::string fail_tmp = fail_dst + ".1.tmp";
+      ok_stage = ok_stage && write_file_str(fail_tmp, "important", 9);
+      auto saved_ro = darwin::g_on_attached_volume;
+      darwin::g_on_attached_volume = [](const char* hp) -> bool {
+        return hp && strstr(hp, "/.idroid-link-") != nullptr;
+      };
+      int r_fail = path::link_fallback(fail_tmp.c_str(), fail_dst.c_str(), EACCES);
+      darwin::g_on_attached_volume = saved_ro;
+      struct stat absent{};
+      ok_stage = ok_stage && r_fail == EROFS && lstat(fail_dst.c_str(), &absent) != 0 &&
+                 errno == ENOENT;
+      unlink(fail_tmp.c_str());
+      ok_stage = ok_stage && rmdir(fail_dir.c_str()) == 0;
     }
     // 2. Direct `<dst>.tmp`, hidden `.<dst>.<suffix>.tmp`, and dotfile `.env.<suffix>.tmp` also publish.
     auto check_pub = [&](const std::string& s, const std::string& d) {
