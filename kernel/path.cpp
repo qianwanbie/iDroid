@@ -499,16 +499,15 @@ int publish_blob(int fd, const char* src, const char* dst) {
 
 }  // namespace
 
-bool jb_rootless_path(const char* p) {
-  if (!g_root_len || strncmp(p, g_root, g_root_len) || p[g_root_len] != '/') return false;
-  const char* rel = p + g_root_len;
-  return strncmp(rel, "/private/var/jb", 15) == 0 && (rel[15] == 0 || rel[15] == '/');
+bool in_guest_root(const char* p) {
+  return g_root_len && strncmp(p, g_root, g_root_len) == 0 && p[g_root_len] == '/';
 }
 
-// Android SELinux denies file:link on app_data_file (EACCES), which breaks dpkg's status-old and
-// .dpkg-tmp backup hard links under /private/var/jb. Materialize an atomic sibling copy with
-// preserved guest owner/mode and publish via RENAME_NOREPLACE so EEXIST semantics stay intact.
-int copy_jb_link(const char* src, const char* dst) {
+// Android SELinux denies file:link on app_data_file (EACCES), which breaks atomic tmp->target
+// link() publication, dpkg's status-old/.dpkg-tmp backup hard links, and package managers.
+// Materialize an atomic sibling copy with preserved guest owner/mode and publish via
+// RENAME_NOREPLACE so EEXIST semantics stay intact.
+int copy_file_link(const char* src, const char* dst) {
   struct stat dst_st;
   if (lstat(dst, &dst_st) == 0) return EEXIST;
   struct stat st;
@@ -588,7 +587,7 @@ int copy_jb_link(const char* src, const char* dst) {
 
 int link_fallback(const char* src, const char* dst, int error) {
   if (error != EACCES && error != EPERM) return error;
-  if (strncmp(src, g_root, g_root_len) || src[g_root_len] != '/') return error;
+  if (!in_guest_root(src) || !in_guest_root(dst)) return error;
   if (network_cache_link(src, dst)) {
     struct stat st;
     if (!lstat(dst, &st)) return EEXIST;
@@ -598,10 +597,12 @@ int link_fallback(const char* src, const char* dst, int error) {
     close(fd);
     return error;
   }
-  if (jb_rootless_path(src) && jb_rootless_path(dst)) {
-    return copy_jb_link(src, dst);
+  // Keep WebKit cache Blobs entries governed exclusively by network_cache_link so
+  // .idroid/<inode> aliases and kBlobLinks refcounts stay consistent across caches.
+  if (webkit_cache_dir(src + g_root_len) && strstr(src + g_root_len, "/Blobs/")) {
+    return error;
   }
-  return error;
+  return copy_file_link(src, dst);
 }
 
 bool blob_alias(const char* name, char* body) {

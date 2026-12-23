@@ -192,12 +192,56 @@ int main() {
     fprintf(stderr, "FAIL WebKitCache blob links\n");
     ++failures;
   }
-  // Unrelated directories and cross-cache targets must keep the original link(2) error.
+  // Ordinary guest directories fall back via atomic copy when SELinux denies hard links, while
+  // cross-cache WebKit Blobs targets and out-of-root paths must keep the original link(2) error.
   std::string unrelated_src = std::string(root) + "/dir/file";
   std::string unrelated_dst = std::string(root) + "/other/key-blob";
-  if (path::link_fallback(unrelated_src.c_str(), unrelated_dst.c_str(), EACCES) != EACCES) {
-    fprintf(stderr, "FAIL unrelated link_fallback should return EACCES\n");
+  if (path::link_fallback(unrelated_src.c_str(), unrelated_dst.c_str(), EACCES) != 0 ||
+      path::link_fallback(unrelated_src.c_str(), unrelated_dst.c_str(), EACCES) != EEXIST) {
+    fprintf(stderr, "FAIL general guest link_fallback atomic copy / EEXIST check\n");
     ++failures;
+  }
+  unlink(unrelated_dst.c_str());
+  // Directory hard-link attempts and out-of-root paths must be refused.
+  std::string dir_src = std::string(root) + "/dir/sub";
+  if (path::link_fallback(dir_src.c_str(), unrelated_dst.c_str(), EACCES) != EPERM) {
+    fprintf(stderr, "FAIL directory link_fallback should return EPERM\n");
+    ++failures;
+  }
+  std::string outside_dst = std::string(root) + "-outside";
+  if (path::link_fallback(unrelated_src.c_str(), outside_dst.c_str(), EACCES) != EACCES) {
+    fprintf(stderr, "FAIL out-of-root link_fallback should return EACCES\n");
+    ++failures;
+  }
+  // Atomic .tmp -> target publication pattern used by Node/Electron apps (e.g. session writes).
+  {
+    std::string tmp_file = std::string(root) + "/dir/session.v4.jsonl.zstd.tmp";
+    std::string pub_file = std::string(root) + "/dir/session.v4.jsonl.zstd";
+    FILE* sf = fopen(tmp_file.c_str(), "wb");
+    if (!sf) {
+      ++failures;
+    } else {
+      fwrite("zstd-payload", 1, 12, sf);
+      fclose(sf);
+      (void)darwin::set_guest_mode(tmp_file.c_str(), -1, 0640);
+      (void)darwin::set_owner(tmp_file.c_str(), -1, 501, 20);
+      int rc = path::link_fallback(tmp_file.c_str(), pub_file.c_str(), EACCES);
+      unlink(tmp_file.c_str());
+      struct stat pst{};
+      bool ok_pub = (rc == 0 && stat(pub_file.c_str(), &pst) == 0);
+      if (ok_pub) {
+        darwin::apply_guest_mode(pst, pub_file.c_str(), -1);
+        ok_pub = ((pst.st_mode & 07777) == 0640 && pst.st_uid == 501 && pst.st_gid == 20 &&
+                  pst.st_size == 12);
+      }
+      if (!ok_pub) {
+        fprintf(stderr, "FAIL atomic tmp->target link_fallback publication (rc=%d)\n", rc);
+        ++failures;
+      } else {
+        printf("ok atomic tmp->target link_fallback publication\n");
+      }
+      unlink(pub_file.c_str());
+    }
   }
   std::string cross_src = std::string(root) + "/NetworkCache/Blobs/hash";
   std::string cross_dst = std::string(root) + "/WebKitCache/Records/key-blob";
