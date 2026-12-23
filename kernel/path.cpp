@@ -497,23 +497,62 @@ int publish_blob(int fd, const char* src, const char* dst) {
   return error;
 }
 
-}  // namespace
+bool in_guest_root(const char* p) {
+  return g_root_len && strncmp(p, g_root, g_root_len) == 0 && p[g_root_len] == '/';
+}
 
 bool jb_rootless_path(const char* p) {
-  if (!g_root_len || strncmp(p, g_root, g_root_len) || p[g_root_len] != '/') return false;
+  if (!in_guest_root(p)) return false;
   const char* rel = p + g_root_len;
   return strncmp(rel, "/private/var/jb", 15) == 0 && (rel[15] == 0 || rel[15] == '/');
 }
 
+// Matches target-derived sibling temp filenames used for atomic no-clobber publication
+// (`<dst>.tmp`, `<dst>.<suffix>.tmp`, `.<dst>.tmp`, or `.<dst>.<suffix>.tmp` -> `<dst>`).
+bool target_derived_tmp_name(std::string_view src_name, std::string_view dst_name) {
+  if (dst_name.empty() || dst_name == "." || dst_name == "..") return false;
+  if (dst_name.ends_with(".tmp") || !src_name.ends_with(".tmp")) return false;
+  std::string_view stem = src_name.substr(0, src_name.size() - 4);
+  auto matches = [&](std::string_view candidate) {
+    if (candidate == dst_name) return true;
+    if (candidate.size() <= dst_name.size() + 1) return false;
+    if (!candidate.starts_with(dst_name) || candidate[dst_name.size()] != '.') return false;
+    std::string_view suffix = candidate.substr(dst_name.size() + 1);
+    return !suffix.empty() && suffix.front() != '.' && suffix.back() != '.';
+  };
+  if (matches(stem)) return true;
+  return dst_name.front() != '.' && stem.starts_with('.') && matches(stem.substr(1));
+}
+
+bool staged_tmp_publish_link(const char* src, const char* dst) {
+  if (!in_guest_root(src) || !in_guest_root(dst)) return false;
+  if (webkit_cache_dir(src + g_root_len)) return false;
+  const char* src_slash = strrchr(src, '/');
+  const char* dst_slash = strrchr(dst, '/');
+  if (!src_slash || !dst_slash) return false;
+  const size_t dir_len = static_cast<size_t>(src_slash - src);
+  if (dir_len != static_cast<size_t>(dst_slash - dst) || memcmp(src, dst, dir_len) != 0)
+    return false;
+  return target_derived_tmp_name(src_slash + 1, dst_slash + 1);
+}
+
 // Android SELinux denies file:link on app_data_file (EACCES), which breaks dpkg's status-old and
-// .dpkg-tmp backup hard links under /private/var/jb. Materialize an atomic sibling copy with
-// preserved guest owner/mode and publish via RENAME_NOREPLACE so EEXIST semantics stay intact.
-int copy_jb_link(const char* src, const char* dst) {
-  struct stat dst_st;
-  if (lstat(dst, &dst_st) == 0) return EEXIST;
+// .dpkg-tmp backup hard links under /private/var/jb as well as same-directory staged `.tmp`
+// atomic publication. Materialize an atomic sibling copy with preserved guest owner/mode/times
+// and publish via RENAME_NOREPLACE so EEXIST semantics stay intact.
+int copy_file_link(const char* src, const char* dst, bool allow_symlink, bool single_link_only,
+                   int fallback_error) {
   struct stat st;
   if (lstat(src, &st) != 0) return errno;
-  if (!S_ISREG(st.st_mode) && !S_ISLNK(st.st_mode)) return EPERM;
+  if (S_ISLNK(st.st_mode)) {
+    if (!allow_symlink) return fallback_error;
+  } else if (!S_ISREG(st.st_mode)) {
+    return (allow_symlink || S_ISDIR(st.st_mode)) ? EPERM : fallback_error;
+  } else if (single_link_only && st.st_nlink != 1) {
+    return fallback_error;
+  }
+  struct stat dst_st;
+  if (lstat(dst, &dst_st) == 0) return EEXIST;
 
   static std::atomic<uint64_t> seq{0};
   const char* slash = strrchr(dst, '/');
@@ -538,9 +577,22 @@ int copy_jb_link(const char* src, const char* dst) {
     return 0;
   }
 
-  darwin::apply_guest_mode(st, src, -1, false);
-  int in = open(src, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-  if (in < 0) return errno;
+  int in = open(src, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+  if (in < 0) return (!allow_symlink && errno == ELOOP) ? fallback_error : errno;
+  if (fstat(in, &st) != 0) {
+    int e = errno;
+    close(in);
+    return e;
+  }
+  if (!S_ISREG(st.st_mode)) {
+    close(in);
+    return (allow_symlink || S_ISDIR(st.st_mode)) ? EPERM : fallback_error;
+  }
+  if (single_link_only && st.st_nlink != 1) {
+    close(in);
+    return fallback_error;
+  }
+  darwin::apply_guest_mode(st, src, in, false);
   int out = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
   if (out < 0) {
     int e = errno;
@@ -572,6 +624,8 @@ int copy_jb_link(const char* src, const char* dst) {
   if (!copy_err) {
     (void)darwin::set_owner(tmp.c_str(), out, st.st_uid, st.st_gid, false, true);
     (void)darwin::set_guest_mode(tmp.c_str(), out, st.st_mode & 07777, false);
+    const struct timespec times[2] = {st.st_atim, st.st_mtim};
+    (void)futimens(out, times);
   }
   if (close(out) != 0 && !copy_err) copy_err = errno;
   if (copy_err) {
@@ -586,9 +640,11 @@ int copy_jb_link(const char* src, const char* dst) {
   return 0;
 }
 
+}  // namespace
+
 int link_fallback(const char* src, const char* dst, int error) {
   if (error != EACCES && error != EPERM) return error;
-  if (strncmp(src, g_root, g_root_len) || src[g_root_len] != '/') return error;
+  if (!in_guest_root(src) || !in_guest_root(dst)) return error;
   if (network_cache_link(src, dst)) {
     struct stat st;
     if (!lstat(dst, &st)) return EEXIST;
@@ -599,7 +655,10 @@ int link_fallback(const char* src, const char* dst, int error) {
     return error;
   }
   if (jb_rootless_path(src) && jb_rootless_path(dst)) {
-    return copy_jb_link(src, dst);
+    return copy_file_link(src, dst, /*allow_symlink=*/true, /*single_link_only=*/false, error);
+  }
+  if (staged_tmp_publish_link(src, dst)) {
+    return copy_file_link(src, dst, /*allow_symlink=*/false, /*single_link_only=*/true, error);
   }
   return error;
 }
