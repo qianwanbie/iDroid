@@ -677,9 +677,11 @@ int copy_file_link(const char* src, const char* dst, bool allow_symlink, bool si
     close(in);
     return e;
   }
+  // Ensure owner rw even under a restrictive umask (e.g. 0222), since Linux requires
+  // owner write permission on the inode to write user.* extended attributes.
+  int copy_err = fchmod(out, 0600) != 0 ? errno : 0;
   char buf[65536];
-  int copy_err = 0;
-  for (;;) {
+  while (!copy_err) {
     ssize_t n = read(in, buf, sizeof buf);
     if (n < 0) {
       if (errno == EINTR) continue;
@@ -700,11 +702,10 @@ int copy_file_link(const char* src, const char* dst, bool allow_symlink, bool si
   }
   if (!copy_err) copy_err = copy_guest_xattrs(in, out);
   if (!copy_err) {
-    int64_t cr_sec = 0, cr_nsec = 0;
-    if (darwin::get_guest_crtime(src, in, false, &cr_sec, &cr_nsec)) {
-      if (int de = darwin::set_guest_crtime(tmp.c_str(), out, cr_sec, cr_nsec, false))
-        copy_err = darwin_to_linux_errno(de);
-    }
+    int64_t cr_sec = st.st_ctim.tv_sec, cr_nsec = st.st_ctim.tv_nsec;
+    (void)darwin::get_guest_crtime(src, in, false, &cr_sec, &cr_nsec);
+    if (int de = darwin::set_guest_crtime(tmp.c_str(), out, cr_sec, cr_nsec, false))
+      copy_err = darwin_to_linux_errno(de);
   }
   if (!copy_err) {
     uint32_t flags = 0;

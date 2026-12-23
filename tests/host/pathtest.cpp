@@ -697,6 +697,38 @@ int main() {
       unlink(fail_tmp.c_str());
       ok_stage = ok_stage && rmdir(fail_dir.c_str()) == 0;
     }
+
+    // 1c. Restrictive umask (0222) still restores guest xattrs and preserves implicit crtime.
+    {
+      std::string um_dst = stage_dir + "/masked.dat";
+      std::string um_tmp = um_dst + ".1.tmp";
+      ok_stage = ok_stage && write_file_str(um_tmp, "umask-data", 10);
+      bool um_xattr = false;
+      if (ok_stage) {
+        if (setxattr(um_tmp.c_str(), "user.com.apple.quarantine", "0081;umask", 10, 0) == 0) {
+          um_xattr = true;
+        } else if (errno != ENOTSUP && errno != EOPNOTSUPP) {
+          ok_stage = false;
+        }
+      }
+      struct stat src_st{};
+      ok_stage = ok_stage && lstat(um_tmp.c_str(), &src_st) == 0;
+      mode_t saved_umask = umask(0222);
+      int r_um = ok_stage ? path::link_fallback(um_tmp.c_str(), um_dst.c_str(), EACCES) : -1;
+      umask(saved_umask);
+      unlink(um_tmp.c_str());
+      std::string got;
+      ok_stage = ok_stage && r_um == 0 && read_file_str(um_dst, got) && got == "umask-data";
+      if (ok_stage && um_xattr) {
+        char qbuf[32] = {};
+        ssize_t qn = getxattr(um_dst.c_str(), "user.com.apple.quarantine", qbuf, sizeof qbuf);
+        int64_t cr_s = 0, cr_ns = 0;
+        ok_stage = (qn == 10 && memcmp(qbuf, "0081;umask", 10) == 0 &&
+                    darwin::get_guest_crtime(um_dst.c_str(), -1, false, &cr_s, &cr_ns) &&
+                    cr_s == src_st.st_ctim.tv_sec && cr_ns == src_st.st_ctim.tv_nsec);
+      }
+      unlink(um_dst.c_str());
+    }
     // 2. Direct `<dst>.tmp`, hidden `.<dst>.<suffix>.tmp`, and dotfile `.env.<suffix>.tmp` also publish.
     auto check_pub = [&](const std::string& s, const std::string& d) {
       if (!write_file_str(s, "ok", 2)) return false;
