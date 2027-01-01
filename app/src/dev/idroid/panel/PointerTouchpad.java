@@ -21,7 +21,8 @@ final class PointerTouchpad {
 
     private enum State { IDLE, PENDING, SCROLLING }
 
-    private final float slopSq;
+    private final float defaultSlopSq;
+    private float activeSlopSq;
     private State state = State.IDLE;
     private float density = 1f;
     private long downTimeMs;
@@ -33,7 +34,8 @@ final class PointerTouchpad {
 
     PointerTouchpad(float slopPx) {
         float s = Float.isFinite(slopPx) && slopPx > 0f ? slopPx : 0f;
-        this.slopSq = s * s;
+        this.defaultSlopSq = s * s;
+        this.activeSlopSq = this.defaultSlopSq;
     }
 
     boolean active() {
@@ -43,6 +45,7 @@ final class PointerTouchpad {
     void cancel() {
         state = State.IDLE;
         density = 1f;
+        activeSlopSq = defaultSlopSq;
         scrollAccumX = 0f;
         scrollAccumY = 0f;
         wheelY = 0f;
@@ -50,16 +53,21 @@ final class PointerTouchpad {
     }
 
     void down(long timeMs, float x, float y) {
-        down(timeMs, x, y, 1f);
+        down(timeMs, x, y, 1f, -1f);
     }
 
     void down(long timeMs, float x, float y, float displayDensity) {
+        down(timeMs, x, y, displayDensity, -1f);
+    }
+
+    void down(long timeMs, float x, float y, float displayDensity, float slopPx) {
         if (!isFinite(x, y)) {
             cancel();
             return;
         }
         state = State.PENDING;
         density = Float.isFinite(displayDensity) && displayDensity > 1f ? displayDensity : 1f;
+        activeSlopSq = Float.isFinite(slopPx) && slopPx >= 0f ? slopPx * slopPx : defaultSlopSq;
         downTimeMs = timeMs;
         downX = lastX = x;
         downY = lastY = y;
@@ -74,7 +82,7 @@ final class PointerTouchpad {
         if (state == State.PENDING) {
             float dx = x - downX;
             float dy = y - downY;
-            if (dx * dx + dy * dy <= slopSq) return;
+            if (dx * dx + dy * dy <= activeSlopSq) return;
             state = State.SCROLLING;
         }
         scrollAccumX += x - lastX;

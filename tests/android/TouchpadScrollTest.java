@@ -43,6 +43,24 @@ public final class TouchpadScrollTest {
             check(!t.finish(850f, 750f), "finish after axis gesture emits nothing");
         }
 
+        // First MOVE batch whose non-zero historical and current axis samples cancel to 0 still
+        // latches axis mode and never falls back to (x, y).
+        {
+            TouchpadScroll.Tracker t = new TouchpadScroll.Tracker();
+            t.begin(1000f, 1000f, 3f);
+            boolean axisReported = TouchpadScroll.hasSample(20f) || TouchpadScroll.hasSample(-20f);
+            float sumY = TouchpadScroll.add(TouchpadScroll.add(0f, 20f), -20f);
+            check(!t.move(axisReported, 0f, sumY, 1000f, 700f),
+                    "canceling axis batch emits no wheel and no coordinate fallback");
+            check(!t.move(false, 0f, 0f, 1000f, 500f),
+                    "later zero-axis batch after canceling batch still stays in axis mode");
+            check(!t.finish(1000f, 400f), "finish after canceling axis batch emits nothing");
+        }
+        check(!TouchpadScroll.hasSample(0f), "zero is not an axis sample");
+        check(!TouchpadScroll.hasSample(Float.NaN), "NaN is not an axis sample");
+        check(!TouchpadScroll.hasSample(Float.POSITIVE_INFINITY), "Inf is not an axis sample");
+        check(TouchpadScroll.hasSample(-0.5f), "non-zero finite value is an axis sample");
+
         // Tracker with OEM pointer-mode two-finger swipe (cls=3, gesture scroll axes == 0):
         // falls back to density-normalized negated (x, y) deltas (including out-of-bounds y).
         {

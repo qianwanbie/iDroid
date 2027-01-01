@@ -48,6 +48,11 @@ final class TouchpadScroll {
         return finite(pixels) / (FALLBACK_DP_PER_WHEEL * scale);
     }
 
+    /** Whether one gesture scroll axis sample is finite and non-zero. */
+    static boolean hasSample(float sample) {
+        return Float.isFinite(sample) && sample != 0f;
+    }
+
     /**
      * {@code sum} with one more sample of a batched move, each a relative distance of its own
      * (the historical samples and the current one); a sample that is no number adds nothing.
@@ -94,10 +99,19 @@ final class TouchpadScroll {
          * {@link #wheelX()} is non-zero and should be emitted.
          */
         boolean move(float axisDx, float axisDy, float x, float y) {
+            return move(hasSample(axisDx) || hasSample(axisDy), axisDx, axisDy, x, y);
+        }
+
+        /**
+         * Processes one {@code ACTION_MOVE} batch where {@code axisReported} indicates that at
+         * least one finite non-zero gesture scroll axis sample was present in the batch (even if
+         * historical and current samples summed to zero).
+         */
+        boolean move(boolean axisReported, float axisDx, float axisDy, float x, float y) {
             float adx = finite(axisDx);
             float ady = finite(axisDy);
             boolean finitePos = Float.isFinite(x) && Float.isFinite(y);
-            if (adx != 0f || ady != 0f) {
+            if (axisReported || adx != 0f || ady != 0f) {
                 sawAxis = true;
                 if (finitePos) {
                     lastX = x;

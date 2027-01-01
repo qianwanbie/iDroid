@@ -205,6 +205,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private boolean surfaceReady;      // guarded by lock
     private SurfaceHolder externalHolder;  // guarded by lock; the external display macOS or tvOS is on
     private int externalWidth, externalHeight;  // guarded by lock
+    private float externalDensity;  // main thread: external SurfaceView display density
+    private float externalTouchSlop = -1f;  // main thread: external SurfaceView scaled touch slop
     private int surfaceWidth, surfaceHeight;  // guarded by lock
     private int layoutWidth, layoutHeight;  // guarded by lock
     private boolean surfaceCleared;    // guarded by lock
@@ -956,6 +958,13 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
      * null. The GPU layer is parented to the view that draws, so it follows onto that display.
      */
     void setExternalSurface(SurfaceView view, int width, int height) {
+        if (view != null) {
+            externalDensity = view.getResources().getDisplayMetrics().density;
+            externalTouchSlop = ViewConfiguration.get(view.getContext()).getScaledTouchSlop();
+        } else {
+            externalDensity = 0f;
+            externalTouchSlop = -1f;
+        }
         SurfaceHolder holder = view != null ? view.getHolder() : null;
         SurfaceView activeView;
         android.view.Surface activeSurface;
@@ -2708,20 +2717,25 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             if (action == MotionEvent.ACTION_DOWN) {
                 mouseHasLast = false;
                 updateMousePointer(e, viewW, viewH, fromExternal, mouseButtons);
-                touchpadSwipe.begin(e.getX(), e.getY(), getResources().getDisplayMetrics().density);
+                touchpadSwipe.begin(e.getX(), e.getY(), pointerDensity(fromExternal));
                 return true;
             }
             if (action == MotionEvent.ACTION_MOVE) {
                 float dy = 0f, dx = 0f;
+                boolean axisReported = false;
                 for (int h = 0; h < e.getHistorySize(); h++) {
-                    dy = TouchpadScroll.add(dy,
-                            e.getHistoricalAxisValue(MotionEvent.AXIS_GESTURE_SCROLL_Y_DISTANCE, h));
-                    dx = TouchpadScroll.add(dx,
-                            e.getHistoricalAxisValue(MotionEvent.AXIS_GESTURE_SCROLL_X_DISTANCE, h));
+                    float hy = e.getHistoricalAxisValue(MotionEvent.AXIS_GESTURE_SCROLL_Y_DISTANCE, h);
+                    float hx = e.getHistoricalAxisValue(MotionEvent.AXIS_GESTURE_SCROLL_X_DISTANCE, h);
+                    if (TouchpadScroll.hasSample(hy) || TouchpadScroll.hasSample(hx)) axisReported = true;
+                    dy = TouchpadScroll.add(dy, hy);
+                    dx = TouchpadScroll.add(dx, hx);
                 }
-                dy = TouchpadScroll.add(dy, e.getAxisValue(MotionEvent.AXIS_GESTURE_SCROLL_Y_DISTANCE));
-                dx = TouchpadScroll.add(dx, e.getAxisValue(MotionEvent.AXIS_GESTURE_SCROLL_X_DISTANCE));
-                if (touchpadSwipe.move(dx, dy, e.getX(), e.getY())) {
+                float cy = e.getAxisValue(MotionEvent.AXIS_GESTURE_SCROLL_Y_DISTANCE);
+                float cx = e.getAxisValue(MotionEvent.AXIS_GESTURE_SCROLL_X_DISTANCE);
+                if (TouchpadScroll.hasSample(cy) || TouchpadScroll.hasSample(cx)) axisReported = true;
+                dy = TouchpadScroll.add(dy, cy);
+                dx = TouchpadScroll.add(dx, cx);
+                if (touchpadSwipe.move(axisReported, dx, dy, e.getX(), e.getY())) {
                     link.wheel(touchpadSwipe.wheelY(), touchpadSwipe.wheelX());
                 }
                 return true;
@@ -2788,6 +2802,15 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         return Build.VERSION.SDK_INT < 29 || e.getClassification() == MotionEvent.CLASSIFICATION_NONE;
     }
 
+    private float pointerDensity(boolean fromExternal) {
+        if (fromExternal && externalDensity > 0f) return externalDensity;
+        return getResources().getDisplayMetrics().density;
+    }
+
+    private float pointerTouchSlop(boolean fromExternal) {
+        return fromExternal && externalTouchSlop >= 0f ? externalTouchSlop : -1f;
+    }
+
     private boolean handlePointerTouchpad(MotionEvent e, int viewW, int viewH, boolean fromExternal) {
         if (penMouse(e)) {
             pointerTouchpad.cancel();
@@ -2807,7 +2830,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                 mouseHasLast = false;
                 updateMousePointer(e, viewW, viewH, fromExternal, 0);
                 pointerTouchpad.down(e.getEventTime(), e.getX(), e.getY(),
-                        getResources().getDisplayMetrics().density);
+                        pointerDensity(fromExternal), pointerTouchSlop(fromExternal));
                 return true;
             case MotionEvent.ACTION_MOVE:
                 if (!pointerTouchpad.active()) return false;

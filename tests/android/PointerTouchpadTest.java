@@ -77,7 +77,22 @@ public final class PointerTouchpadTest {
             check(!pad.finish(160, false), "no stray click");
         }
 
-        // 6. Physical button press or cancel mid-gesture clears pending tap cleanly.
+        // 6. Per-gesture slop and density override (e.g. 1x external display vs 3x phone).
+        {
+            PointerTouchpad pad = new PointerTouchpad(24f);  // 3x phone default slop
+            pad.down(100, 500f, 500f, 1f, 8f);               // 1x external display slop = 8 px
+            pad.sample(500f, 490f);                          // 10 px exceeds 8 px external slop
+            check(pad.flushScroll(), "external slop transitions to scroll at 10 px");
+            checkNear(pad.wheelY(), 10f / 60f, "1x external density scales at 60 px/wheel");
+            check(!pad.finish(150, false), "scroll suppresses click");
+            // Next gesture on built-in display restores default phone slop (24 px).
+            pad.down(200, 500f, 500f, 3f);
+            pad.sample(500f, 490f);                          // 10 px stays inside 24 px phone slop
+            check(!pad.flushScroll(), "phone slop keeps 10 px jitter as a tap");
+            check(pad.finish(240, false), "short tap within phone slop clicks");
+        }
+
+        // 7. Physical button press or cancel mid-gesture clears pending tap cleanly.
         {
             PointerTouchpad pad = new PointerTouchpad(12f);
             pad.down(100, 500f, 300f);
@@ -86,7 +101,7 @@ public final class PointerTouchpadTest {
             check(!pad.finish(120, false), "no stray click after cancel");
         }
 
-        // 7. Non-finite coordinates are rejected safely.
+        // 8. Non-finite coordinates are rejected safely.
         {
             PointerTouchpad pad = new PointerTouchpad(12f);
             pad.down(100, Float.NaN, 300f);
