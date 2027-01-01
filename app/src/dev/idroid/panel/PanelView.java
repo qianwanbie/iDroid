@@ -316,6 +316,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private MacTouchMode touchMode;     // main thread: mode of the live contacts
     private final MacMenuBar menuBar;
     private final MacTouchMouse touchMouse;
+    private final PointerTouchpad pointerTouchpad;
+    private final TouchpadScroll.Tracker touchpadSwipe = new TouchpadScroll.Tracker();
     /** Active stylus contact forwarded to the current link, and its last normalized position. */
     private int stylusPointerId = -1;
     private float stylusX, stylusY;
@@ -426,6 +428,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                 ? new TvRemote(slop, TvRemote.SURFACE_DP * getResources().getDisplayMetrics().density) : null;
         menuBar = mac ? new MacMenuBar(device.home(context), slop, this::sendDirect) : null;
         touchMouse = mac ? new MacTouchMouse(slop, this::sendContacts) : null;
+        pointerTouchpad = mac ? new PointerTouchpad(slop) : null;
         phoneDisplayPrefs = device.iphone()
                 ? context.getSharedPreferences(PhoneDisplay.PREFS, Context.MODE_PRIVATE) : null;
         macTouchPrefs = mac ? context.getSharedPreferences("panel", Context.MODE_PRIVATE) : null;
@@ -1208,6 +1211,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         if (link == null) return;
         mouseHasLast = false;
         mouseSplashPress = false;
+        if (pointerTouchpad != null) pointerTouchpad.cancel();
+        touchpadSwipe.reset();
         if (pen.reset() | mouseButtons != 0) {  // a pen's right click lets go too
             mouseButtons = 0;
             link.pointer(now, 0, 0, 0f, 0f);
@@ -2271,6 +2276,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         }
         mouseHasLast = false;
         mouseButtons = 0;
+        if (pointerTouchpad != null) pointerTouchpad.cancel();
+        touchpadSwipe.reset();
         // A press that began on the splash stays suppressed when the connection opens.
         if (connection == 0) {
             mouseSplashPress = false;
@@ -2692,6 +2699,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             }
         }
         if (twoFingerSwipe(e)) {
+            if (pointerTouchpad != null) pointerTouchpad.cancel();
             // A touchpad's two-finger scroll is one fake finger (TouchpadScroll). It comes down
             // where Android's pointer is, which the swipe does not move: the Mac's pointer goes
             // there first, as for a wheel below, and stays. Each move's distance is the Mac's
@@ -2700,6 +2708,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             if (action == MotionEvent.ACTION_DOWN) {
                 mouseHasLast = false;
                 updateMousePointer(e, viewW, viewH, fromExternal, mouseButtons);
+                touchpadSwipe.begin(e.getX(), e.getY(), getResources().getDisplayMetrics().density);
                 return true;
             }
             if (action == MotionEvent.ACTION_MOVE) {
@@ -2712,12 +2721,21 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                 }
                 dy = TouchpadScroll.add(dy, e.getAxisValue(MotionEvent.AXIS_GESTURE_SCROLL_Y_DISTANCE));
                 dx = TouchpadScroll.add(dx, e.getAxisValue(MotionEvent.AXIS_GESTURE_SCROLL_X_DISTANCE));
-                if (dy != 0f || dx != 0f) link.wheel(TouchpadScroll.wheel(dy), TouchpadScroll.wheel(dx));
+                if (touchpadSwipe.move(dx, dy, e.getX(), e.getY())) {
+                    link.wheel(touchpadSwipe.wheelY(), touchpadSwipe.wheelX());
+                }
                 return true;
             }
-            if (action == MotionEvent.ACTION_UP) return true;
+            if (action == MotionEvent.ACTION_UP) {
+                if (touchpadSwipe.finish(e.getX(), e.getY())) {
+                    link.wheel(touchpadSwipe.wheelY(), touchpadSwipe.wheelX());
+                }
+                return true;
+            }
         }
+        touchpadSwipe.reset();
         if (action == MotionEvent.ACTION_SCROLL) {
+            if (pointerTouchpad != null) pointerTouchpad.cancel();
             float vy = e.getAxisValue(MotionEvent.AXIS_VSCROLL);
             float hx = e.getAxisValue(MotionEvent.AXIS_HSCROLL);
             if (vy != 0f || hx != 0f) {
@@ -2741,10 +2759,14 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         }
         if (action == MotionEvent.ACTION_HOVER_EXIT) {
             mouseHasLast = false;
+            if (pointerTouchpad != null) pointerTouchpad.cancel();
+            touchpadSwipe.reset();
             return true;
         }
         if (action == MotionEvent.ACTION_CANCEL) {
             mouseHasLast = false;
+            if (pointerTouchpad != null) pointerTouchpad.cancel();
+            touchpadSwipe.reset();
             if (penMouse(e)) penButtons(e);  // the pen's stroke ends here too (PenState.tip)
             if (mouseButtons != 0) {
                 mouseButtons = 0;
@@ -2752,9 +2774,73 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             }
             return true;
         }
+        if (pointerTouchpad != null && handlePointerTouchpad(e, viewW, viewH, fromExternal)) return true;
         if (penMouse(e)) penButtonClick(e, action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_MOVE);
         updateMousePointer(e, viewW, viewH, fromExternal, penMouse(e) ? penButtons(e) : mouseButtonMask(e));
         return true;
+    }
+
+    private static boolean isPointerTouchpadFinger(MotionEvent e) {
+        if (!e.isFromSource(InputDevice.SOURCE_MOUSE)
+                || e.isFromSource(InputDevice.SOURCE_TOUCHPAD)
+                || e.getPointerCount() != 1
+                || e.getToolType(0) != MotionEvent.TOOL_TYPE_FINGER) return false;
+        return Build.VERSION.SDK_INT < 29 || e.getClassification() == MotionEvent.CLASSIFICATION_NONE;
+    }
+
+    private boolean handlePointerTouchpad(MotionEvent e, int viewW, int viewH, boolean fromExternal) {
+        if (penMouse(e)) {
+            pointerTouchpad.cancel();
+            return false;
+        }
+        int action = e.getActionMasked();
+        if (mouseButtonMask(e) != 0 || !isPointerTouchpadFinger(e)
+                || action == MotionEvent.ACTION_HOVER_ENTER
+                || action == MotionEvent.ACTION_HOVER_MOVE
+                || action == MotionEvent.ACTION_BUTTON_PRESS
+                || action == MotionEvent.ACTION_BUTTON_RELEASE) {
+            pointerTouchpad.cancel();
+            return false;
+        }
+        switch (action) {
+            case MotionEvent.ACTION_DOWN:
+                mouseHasLast = false;
+                updateMousePointer(e, viewW, viewH, fromExternal, 0);
+                pointerTouchpad.down(e.getEventTime(), e.getX(), e.getY(),
+                        getResources().getDisplayMetrics().density);
+                return true;
+            case MotionEvent.ACTION_MOVE:
+                if (!pointerTouchpad.active()) return false;
+                for (int h = 0; h < e.getHistorySize(); ++h) {
+                    pointerTouchpad.sample(e.getHistoricalX(0, h), e.getHistoricalY(0, h));
+                }
+                pointerTouchpad.sample(e.getX(), e.getY());
+                if (pointerTouchpad.flushScroll()) {
+                    link.wheel(pointerTouchpad.wheelY(), pointerTouchpad.wheelX());
+                }
+                return true;
+            case MotionEvent.ACTION_UP:
+                if (!pointerTouchpad.active()) return false;
+                boolean canceled = (e.getFlags() & MotionEvent.FLAG_CANCELED) != 0;
+                if (!canceled) {
+                    pointerTouchpad.sample(e.getX(), e.getY());
+                    if (pointerTouchpad.flushScroll()) {
+                        link.wheel(pointerTouchpad.wheelY(), pointerTouchpad.wheelX());
+                    }
+                }
+                if (pointerTouchpad.finish(e.getEventTime(), canceled)) {
+                    long now = timeOf(e);
+                    mouseHasLast = false;
+                    mouseSample(now, pointerTouchpad.clickX(), pointerTouchpad.clickY(),
+                            viewW, viewH, fromExternal, 1);
+                    mouseSample(now, pointerTouchpad.clickX(), pointerTouchpad.clickY(),
+                            viewW, viewH, fromExternal, 0);
+                }
+                return true;
+            default:
+                pointerTouchpad.cancel();
+                return false;
+        }
     }
 
     /** A pen over a system that takes no Apple Pencil, as a mouse (penMouse). */
